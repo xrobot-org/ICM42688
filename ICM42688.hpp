@@ -8,17 +8,22 @@ depends: []
 // clang-format on
 
 #include <array>
+#include <chrono>
+#include <cstring>
 #include <memory>
 
 #include "database.hpp"
 #include "gpio.hpp"
 #include "libxr_def.hpp"
+#include "logger.hpp"
 #include "message.hpp"
 #include "pid.hpp"
 #include "pwm.hpp"
 #include "ramfs.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
+#include "timebase.hpp"
+#include "timer.hpp"
 #include "transform.hpp"
 
 /**
@@ -166,19 +171,20 @@ class ICM42688
             LibXR::Topic::CreateTopic<decltype(gyro_data_)>(param.gyro_topic_name)),
         topic_accl_(
             LibXR::Topic::CreateTopic<decltype(accl_data_)>(param.accl_topic_name)),
-        cs_(std::addressof(cs)),
         int_(std::addressof(interrupt)),
-        spi_(std::addressof(spi)),
+        spi_dev_(spi.RegisterDevice(&cs, false)),
+        sync_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite,
+                                 std::chrono::milliseconds{kSpiTimeoutMs})),
         pwm_(std::addressof(heater_pwm)),
         rotation_(std::move(param.rotation)),
         pid_heat_(param.pid_param),
-        op_spi_(sem_spi_),
         cmd_file_(LibXR::RamFS::CreateFile("icm42688", CommandFunc, this)),
         gyro_data_key_(database, "icm42688_gyro_data",
                        Eigen::Matrix<float, 3, 1>(0.0f, 0.0f, 0.0f))
   {
     ramfs.Add(cmd_file_);
 
+    cs.Write(true);
     int_->DisableInterrupt();
 
     auto int_cb = LibXR::GPIO::Callback::Create(
@@ -354,14 +360,27 @@ class ICM42688
    */
   static void ThreadFunc(ICM42688* self)
   {
+    bool read_failed = false;
     while (true)
     {
       if (self->new_data_.Wait(50) == LibXR::ErrorCode::OK)
       {
-        self->Read(ICM42688_REG_TEMP_DATA1, ICM42688_READ_LEN);
-        self->Parse();
-        self->topic_gyro_.Publish(self->gyro_data_);
-        self->topic_accl_.Publish(self->accl_data_);
+        if (self->Read(ICM42688_REG_TEMP_DATA1, ICM42688_READ_LEN))
+        {
+          read_failed = false;
+          self->Parse();
+          self->topic_gyro_.Publish(self->gyro_data_);
+          self->topic_accl_.Publish(self->accl_data_);
+        }
+        else if (!read_failed)
+        {
+          read_failed = true;
+          XR_LOG_WARN("ICM42688: SPI read failed.");
+        }
+      }
+      else
+      {
+        XR_LOG_WARN("ICM42688: wait timeout.");
       }
     }
   }
@@ -377,9 +396,8 @@ class ICM42688
    */
   void WriteSingle(uint8_t reg, uint8_t data)
   {
-    cs_->Write(false);
-    spi_->MemWrite(reg, data, op_spi_);
-    cs_->Write(true);
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg & 0x7FU), data};
+    (void)sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx)));
   }
 
   /**
@@ -394,11 +412,11 @@ class ICM42688
   uint8_t ReadSingle(uint8_t reg)
   {
     LibXR::Thread::Sleep(50);
-    uint8_t data = 0;
-    cs_->Write(false);
-    spi_->MemRead(reg, data, op_spi_);
-    cs_->Write(true);
-    return data;
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg | 0x80U), 0x00U};
+    uint8_t rx[2] = {};
+    const auto ans =
+        sync_rw_(LibXR::RawData(rx, sizeof(rx)), LibXR::ConstRawData(tx, sizeof(tx)));
+    return (ans == LibXR::ErrorCode::OK) ? rx[1] : 0U;
   }
 
   /**
@@ -409,12 +427,26 @@ class ICM42688
    *            Start register address.
    * @param len 读取字节数。
    *            Number of bytes to read.
+   * @return 读取成功返回 true，否则返回 false。
+   *         True when the SPI burst read succeeds, false otherwise.
    */
-  void Read(uint8_t reg, uint8_t len)
+  bool Read(uint8_t reg, uint8_t len)
   {
-    cs_->Write(false);
-    spi_->MemRead(reg, {buffer_, len}, op_spi_);
-    cs_->Write(true);
+    const size_t total = static_cast<size_t>(len) + 1U;
+    if (len == 0U || total > sizeof(tx_buf_))
+    {
+      return false;
+    }
+    std::memset(tx_buf_, 0, total);
+    tx_buf_[0] = static_cast<uint8_t>(reg | 0x80U);
+    const auto ans =
+        sync_rw_(LibXR::RawData(rx_buf_, total), LibXR::ConstRawData(tx_buf_, total));
+    if (ans != LibXR::ErrorCode::OK)
+    {
+      return false;
+    }
+    std::memcpy(buffer_, rx_buf_ + 1U, len);
+    return true;
   }
 
   /**
@@ -721,6 +753,8 @@ class ICM42688
   }
 
  private:
+  static constexpr uint32_t kSpiTimeoutMs = 20U;
+
   DataRate data_rate_;
   AcclRange accl_range_;
   GyroRange gyro_range_;
@@ -735,17 +769,19 @@ class ICM42688
   LibXR::MicrosecondTimestamp last_int_time_ = 0;
   LibXR::MicrosecondTimestamp::Duration dt_ = 0;
 
-  uint8_t buffer_[ICM42688_READ_LEN];
+  uint8_t buffer_[ICM42688_READ_LEN] = {};
+  uint8_t tx_buf_[ICM42688_READ_LEN + 1U] = {};
+  uint8_t rx_buf_[ICM42688_READ_LEN + 1U] = {};
   Eigen::Matrix<float, 3, 1> gyro_data_, accl_data_;
 
   LibXR::Topic topic_gyro_, topic_accl_;
-  LibXR::GPIO *cs_, *int_;
-  LibXR::SPI* spi_;
+  LibXR::GPIO* int_;
+  LibXR::SPIDevice spi_dev_;
+  LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> sync_rw_;
   LibXR::PWM* pwm_;
   LibXR::Quaternion<float> rotation_;
   LibXR::PID<float> pid_heat_;
-  LibXR::Semaphore sem_spi_, new_data_;
-  LibXR::SPI::OperationRW op_spi_;
+  LibXR::Semaphore new_data_;
   LibXR::RamFS::File cmd_file_;
   LibXR::Database::Key<Eigen::Matrix<float, 3, 1>> gyro_data_key_;
   LibXR::Thread thread_;
