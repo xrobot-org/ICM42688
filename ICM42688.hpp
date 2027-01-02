@@ -8,7 +8,10 @@ depends: []
 // clang-format on
 
 #include <array>
+#include <atomic>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <memory>
 
@@ -17,9 +20,11 @@ depends: []
 #include "libxr_def.hpp"
 #include "logger.hpp"
 #include "message.hpp"
+#include "mutex.hpp"
 #include "pid.hpp"
 #include "pwm.hpp"
 #include "ramfs.hpp"
+#include "semaphore.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
@@ -174,7 +179,7 @@ class ICM42688
         int_(std::addressof(interrupt)),
         spi_dev_(spi.RegisterDevice(&cs, false)),
         sync_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite,
-                                 std::chrono::milliseconds{kSpiTimeoutMs})),
+                                 std::chrono::milliseconds{SPI_TIMEOUT_MS})),
         pwm_(std::addressof(heater_pwm)),
         rotation_(std::move(param.rotation)),
         pid_heat_(param.pid_param),
@@ -182,8 +187,6 @@ class ICM42688
         gyro_data_key_(database, "icm42688_gyro_data",
                        Eigen::Matrix<float, 3, 1>(0.0f, 0.0f, 0.0f))
   {
-    ramfs.Add(cmd_file_);
-
     cs.Write(true);
     int_->DisableInterrupt();
 
@@ -191,7 +194,14 @@ class ICM42688
         [](bool in_isr, ICM42688* self)
         {
           auto now = LibXR::Timebase::GetMicroseconds();
-          self->dt_ = now - self->last_int_time_;
+          if (self->has_last_int_time_)
+          {
+            self->dt_ = now - self->last_int_time_;
+          }
+          else
+          {
+            self->has_last_int_time_ = true;
+          }
           self->last_int_time_ = now;
           self->new_data_.PostFromCallback(in_isr);
         },
@@ -205,6 +215,8 @@ class ICM42688
     }
     XR_LOG_PASS("ICM42688: Init success.");
 
+    ramfs.Add(cmd_file_);
+
     // 加热 PWM 在温控定时任务启动前配置好
     // The heater PWM is configured before the temperature control task starts
     pwm_->SetConfig({.frequency = 30000});
@@ -216,133 +228,180 @@ class ICM42688
 
     void (*temp_ctrl_fun)(ICM42688*) = [](ICM42688* self)
     {
-      float duty =
-          self->pid_heat_.Calculate(self->target_temperature_, self->temperature_, 0.01f);
+      const bool has_temp = (self->has_temp_.load(std::memory_order_acquire) != 0U);
+      const uint32_t last_ms = self->last_temp_ms_.load(std::memory_order_relaxed);
+      const float temp =
+          std::bit_cast<float>(self->temperature_bits_.load(std::memory_order_relaxed));
+      const uint32_t now_ms = static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds());
+      if (!has_temp || (now_ms - last_ms) > TEMP_TIMEOUT_MS || !std::isfinite(temp) ||
+          temp < TEMP_MIN_C || temp > TEMP_MAX_C ||
+          !std::isfinite(self->target_temperature_) ||
+          self->target_temperature_ > TEMP_MAX_C)
+      {
+        self->pid_heat_.Reset();
+        self->pwm_->SetDutyCycle(0.0f);
+        return;
+      }
+      float duty = self->pid_heat_.Calculate(self->target_temperature_, temp, 0.01f);
       duty = std::clamp(duty, 0.0f, 1.0f);
       self->pwm_->SetDutyCycle(duty);
     };
 
     auto temp_ctrl = LibXR::Timer::CreateTask(temp_ctrl_fun, this, 10);
 
-    LibXR::Timer::Add(temp_ctrl);
     LibXR::Timer::Start(temp_ctrl);
+    LibXR::Timer::Add(temp_ctrl);
   }
 
   /**
    * @brief 关闭加速度计与陀螺仪。
    *        Power off the accelerometer and the gyroscope.
    */
-  void Off() { WriteSingle(0X4E, 0x00); }
+  bool Off() { return WriteSingle(0X4E, 0x00); }
 
   /**
    * @brief 以低噪声模式开启加速度计与陀螺仪。
    *        Power on the accelerometer and the gyroscope in low-noise mode.
    */
-  void On() { WriteSingle(0X4E, 0x0f); }
+  bool On() { return WriteSingle(0X4E, 0x0f); }
 
   /**
    * @brief 软复位芯片，校验 WHO_AM_I，并配置滤波器、中断、量程与 ODR。
    *        Soft-reset the chip, check WHO_AM_I, and configure the filters, the
    *        interrupt, the ranges and the ODR.
    *
-   * @return 初始化成功返回 true，WHO_AM_I 不符时返回 false。
-   *         True on success, false when WHO_AM_I does not match.
+   * @return 初始化成功返回 true，WHO_AM_I 不符或 SPI 失败时返回 false。
+   *         True on success, false when WHO_AM_I does not match or SPI fails.
    */
   bool Init()
   {
     /* Select Bank 0 */
-    WriteSingle(0x76, 0x00);
+    if (!WriteSingle(0x76, 0x00))
+    {
+      return false;
+    }
     /* Software reset */
-    WriteSingle(0x11, 0x01);
+    if (!WriteSingle(0x11, 0x01))
+    {
+      return false;
+    }
     LibXR::Thread::Sleep(5);
     /* Read INT status to switch SPI mode */
     auto buf = ReadSingle(0x2D);
     UNUSED(buf);
     /* Select Bank 0 */
-    WriteSingle(0x76, 0x00);
+    if (!WriteSingle(0x76, 0x00))
+    {
+      return false;
+    }
     /* Check WhoAmI register */
-    buf = ReadSingle(0x75);
-    while (buf != 0x47)
+    bool ok = false;
+    buf = ReadSingle(0x75, &ok);
+    if (!ok || buf != 0x47)
     {
       return false;
     }
 
-    Off();
+    if (!Off())
+    {
+      return false;
+    }
 
     /***** Anti-Aliasing Filter Configuration *****/
 
     /* Configure GYRO anti-aliasing filters */
     /* Select Bank 1 */
-    WriteSingle(0x76, 0x01);
-    WriteSingle(0x0B, 0xA0);  // Enable anti-aliasing and notch filters
-    WriteSingle(0x0C, 0x05);  // GYRO_AAF_DELT = 5 (default 13)
-    WriteSingle(0x0D, 0x19);  // GYRO_AAF_DELTSQR = 25 (default 170)
-    WriteSingle(0x0E, 0xa0);  // GYRO_AAF_BITSHIFT = 10 (default 8)
+    if (!WriteSingle(0x76, 0x01) || !WriteSingle(0x0B, 0xA0) ||
+        !WriteSingle(0x0C, 0x05) || !WriteSingle(0x0D, 0x19) || !WriteSingle(0x0E, 0xa0))
+    {
+      return false;
+    }
 
     /* Turn the ACCEL anti-aliasing filter off */
     /* Select Bank 2 */
-    WriteSingle(0x76, 0x02);
-    WriteSingle(0x03, 0x05);  // ACCEL_AAF_DIS = 1 (filter off), ACCEL_AAF_DELT = 2
-    WriteSingle(0x04, 0x19);  // ACCEL_AAF_DELTSQR = 25, unused while the filter is off
-    WriteSingle(0x05, 0xa0);  // ACCEL_AAF_BITSHIFT = 10, unused while the filter is off
+    if (!WriteSingle(0x76, 0x02) || !WriteSingle(0x03, 0x05) ||
+        !WriteSingle(0x04, 0x19) || !WriteSingle(0x05, 0xa0))
+    {
+      return false;
+    }
 
     /***** Custom Filter Settings *****/
 
     /* Select Bank 0 */
-    WriteSingle(0x76, 0x00);
-    /* Interrupt output configuration */
-    WriteSingle(0x14, 0x12);  // INT1 & INT2: pulse mode, active low
-    /* Temp & Gyro_Config1 */
-    WriteSingle(0x51, 0xca);  // Latency = 32ms, GYRO_UI_FILT_ORD=3
-    /* GYRO_ACCEL_CONFIG0 */
-    WriteSingle(0x52, 0x22);  // Set LPF bandwidth
-    /* ACCEL_CONFIG1 */
-    WriteSingle(0x53, 0x0D);  // Reserved / no config
-    /* INT_CONFIG0 */
-    WriteSingle(0x63, 0x00);  // Default
-    /* INT_CONFIG1 */
-    WriteSingle(0x64, 0x00);  // Enable interrupt pins
-    /* INT_SOURCE0 */
-    WriteSingle(0x65, 0x08);  // DRDY routed to INT1
-    /* INT_SOURCE1 */
-    WriteSingle(0x66, 0x00);  // Default
-    /* INT_SOURCE3 */
-    WriteSingle(0x68, 0x00);  // Default
-    WriteSingle(0x69, 0x00);  // Default
+    if (!WriteSingle(0x76, 0x00) ||
+        /* Interrupt output configuration */
+        !WriteSingle(0x14, 0x12) ||  // INT1 & INT2: pulse mode, active low
+        /* Temp & Gyro_Config1 */
+        !WriteSingle(0x51, 0xca) ||  // Latency = 32ms, GYRO_UI_FILT_ORD=3
+        /* GYRO_ACCEL_CONFIG0 */
+        !WriteSingle(0x52, 0x22) ||  // Set LPF bandwidth
+        /* ACCEL_CONFIG1 */
+        !WriteSingle(0x53, 0x0D) ||  // Reserved / no config
+        /* INT_CONFIG0 */
+        !WriteSingle(0x63, 0x00) ||  // Default
+        /* INT_CONFIG1 */
+        !WriteSingle(0x64, 0x00) ||  // Enable interrupt pins
+        /* INT_SOURCE0 */
+        !WriteSingle(0x65, 0x08) ||  // DRDY routed to INT1
+        /* INT_SOURCE1 */
+        !WriteSingle(0x66, 0x00) ||  // Default
+        /* INT_SOURCE3 */
+        !WriteSingle(0x68, 0x00) ||  // Default
+        !WriteSingle(0x69, 0x00))    // Default
+    {
+      return false;
+    }
 
     /* Disable AFSR (see: https://github.com/ArduPilot/ardupilot/pull/25332) */
-    uint8_t intf = ReadSingle(0x4D);
+    ok = false;
+    uint8_t intf = ReadSingle(0x4D, &ok);
+    if (!ok)
+    {
+      return false;
+    }
     intf &= ~0xC0;
     intf |= 0x40;
-    WriteSingle(0x4D, intf);
-
-    /* Select Bank 0 */
-    WriteSingle(0x76, 0x00);
-    /* Power on sensors */
-    On();
-
-    /* Gyroscope configuration */
-    WriteSingle(0x4F, (uint8_t(gyro_range_) << 5) | uint8_t(data_rate_));
-    /* Accelerometer configuration */
-    WriteSingle(0x50, (uint8_t(accl_range_) << 5) | uint8_t(data_rate_));
-
-    /* Select Bank 0 */
-    WriteSingle(0x76, 0x00);
-
-    /* Enable RTC */
-    WriteSingle(0x77, 0x95);
-
-    /* Select Bank 1 */
-    WriteSingle(0x76, 0x01);
-
-    /* Enable external clock (CLKIN) */
-    if (enable_clk_in_)
+    if (!WriteSingle(0x4D, intf))
     {
-      WriteSingle(0x7B, 0x04);
+      return false;
     }
 
     /* Select Bank 0 */
-    WriteSingle(0x76, 0x00);
+    if (!WriteSingle(0x76, 0x00))
+    {
+      return false;
+    }
+    /* Power on sensors */
+    if (!On())
+    {
+      return false;
+    }
+
+    /* Gyroscope configuration */
+    if (!WriteSingle(0x4F, (uint8_t(gyro_range_) << 5) | uint8_t(data_rate_)) ||
+        /* Accelerometer configuration */
+        !WriteSingle(0x50, (uint8_t(accl_range_) << 5) | uint8_t(data_rate_)) ||
+        /* Select Bank 0 */
+        !WriteSingle(0x76, 0x00) ||
+        /* Enable RTC */
+        !WriteSingle(0x77, 0x95) ||
+        /* Select Bank 1 */
+        !WriteSingle(0x76, 0x01))
+    {
+      return false;
+    }
+
+    /* Enable external clock (CLKIN) */
+    if (enable_clk_in_ && !WriteSingle(0x7B, 0x04))
+    {
+      return false;
+    }
+
+    /* Select Bank 0 */
+    if (!WriteSingle(0x76, 0x00))
+    {
+      return false;
+    }
 
     LibXR::Thread::Sleep(50);
     int_->EnableInterrupt();
@@ -394,10 +453,11 @@ class ICM42688
    * @param data 写入的值。
    *             Value to write.
    */
-  void WriteSingle(uint8_t reg, uint8_t data)
+  bool WriteSingle(uint8_t reg, uint8_t data)
   {
     const uint8_t tx[2] = {static_cast<uint8_t>(reg & 0x7FU), data};
-    (void)sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx)));
+    return sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx))) ==
+           LibXR::ErrorCode::OK;
   }
 
   /**
@@ -406,16 +466,22 @@ class ICM42688
    *
    * @param reg 寄存器地址。
    *            Register address.
+   * @param ok 可选输出参数，指示本次 SPI 传输是否成功。
+   *           Optional output flag indicating whether the SPI transfer succeeded.
    * @return 寄存器的值。
    *         Register value.
    */
-  uint8_t ReadSingle(uint8_t reg)
+  uint8_t ReadSingle(uint8_t reg, bool* ok = nullptr)
   {
     LibXR::Thread::Sleep(50);
     const uint8_t tx[2] = {static_cast<uint8_t>(reg | 0x80U), 0x00U};
     uint8_t rx[2] = {};
     const auto ans =
         sync_rw_(LibXR::RawData(rx, sizeof(rx)), LibXR::ConstRawData(tx, sizeof(tx)));
+    if (ok != nullptr)
+    {
+      *ok = (ans == LibXR::ErrorCode::OK);
+    }
     return (ans == LibXR::ErrorCode::OK) ? rx[1] : 0U;
   }
 
@@ -458,7 +524,14 @@ class ICM42688
   void Parse()
   {
     int16_t t = static_cast<int16_t>(buffer_[0] << 8 | buffer_[1]);
-    temperature_ = static_cast<float>(t) / 132.48f + 25.0f;
+    const float temp = static_cast<float>(t) / 132.48f + 25.0f;
+    temperature_bits_.store(std::bit_cast<uint32_t>(temp), std::memory_order_relaxed);
+    if (std::isfinite(temp) && temp >= TEMP_MIN_C && temp <= TEMP_MAX_C)
+    {
+      last_temp_ms_.store(static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()),
+                          std::memory_order_relaxed);
+      has_temp_.store(1U, std::memory_order_release);
+    }
 
     std::array<int16_t, 3> accl_raw_u16, gyro_raw_u16;
     std::array<float, 3> accl_raw, gyro_raw;
@@ -474,12 +547,16 @@ class ICM42688
       gyro_raw[i] = static_cast<float>(gyro_raw_u16[i]) * GetGyroLSB() * M_DEG2RAD_MULT;
     }
 
-    if (in_cali_)
+    if (in_cali_.load(std::memory_order_acquire) != 0U)
     {
-      gyro_cali_.data()[0] += gyro_raw_u16[0];
-      gyro_cali_.data()[1] += gyro_raw_u16[1];
-      gyro_cali_.data()[2] += gyro_raw_u16[2];
-      cali_counter_++;
+      LibXR::Mutex::LockGuard lock(cali_mutex_);
+      if (in_cali_.load(std::memory_order_relaxed) != 0U)
+      {
+        gyro_cali_.data()[0] += gyro_raw_u16[0];
+        gyro_cali_.data()[1] += gyro_raw_u16[1];
+        gyro_cali_.data()[2] += gyro_raw_u16[2];
+        cali_counter_++;
+      }
     }
 
     accl_data_ =
@@ -562,6 +639,14 @@ class ICM42688
     }
   }
 
+  static float CaliMean(int64_t sum, uint32_t cnt)
+  {
+    const int64_t denom = static_cast<int64_t>(cnt);
+    const int64_t q = sum / denom;
+    const int64_t r = sum % denom;
+    return static_cast<float>(q) + static_cast<float>(r) / static_cast<float>(cnt);
+  }
+
   /**
    * @brief RamFS 命令 `icm42688`：显示数据、查看陀螺仪零偏、校准零偏。
    *        RamFS command `icm42688`: show data, list the gyroscope zero offset, and
@@ -601,11 +686,12 @@ class ICM42688
       }
       else if (strcmp(argv[1], "cali") == 0)
       {
-        self->gyro_data_key_.data_.x() = 0.0, self->gyro_data_key_.data_.y() = 0.0,
-        self->gyro_data_key_.data_.z() = 0.0;
-        self->gyro_cali_ = Eigen::Matrix<int64_t, 3, 1>(0.0, 0.0, 0.0);
-        self->cali_counter_ = 0;
-        self->in_cali_ = true;
+        {
+          LibXR::Mutex::LockGuard lock(self->cali_mutex_);
+          self->gyro_cali_ = Eigen::Matrix<int64_t, 3, 1>(0, 0, 0);
+          self->cali_counter_ = 0;
+          self->in_cali_.store(1U, std::memory_order_release);
+        }
         LibXR::STDIO::Printf<
             "Starting gyroscope calibration. Please keep the device "
             "steady.\r\n">();
@@ -616,51 +702,67 @@ class ICM42688
           LibXR::Thread::Sleep(1000);
         }
         LibXR::STDIO::Printf<"\r\nProgress: Done\r\n">();
-        self->in_cali_ = false;
+
+        Eigen::Matrix<int64_t, 3, 1> cali_sum;
+        uint32_t cali_cnt = 0;
+        {
+          LibXR::Mutex::LockGuard lock(self->cali_mutex_);
+          self->in_cali_.store(0U, std::memory_order_release);
+          cali_sum = self->gyro_cali_;
+          cali_cnt = self->cali_counter_;
+        }
         LibXR::Thread::Sleep(1000);
 
-        self->gyro_data_key_.data_.x() = static_cast<double>(self->gyro_cali_.data()[0]) /
-                                         static_cast<double>(self->cali_counter_) *
-                                         self->GetGyroLSB() * M_DEG2RAD_MULT;
-        self->gyro_data_key_.data_.y() = static_cast<double>(self->gyro_cali_.data()[1]) /
-                                         static_cast<double>(self->cali_counter_) *
-                                         self->GetGyroLSB() * M_DEG2RAD_MULT;
-        self->gyro_data_key_.data_.z() = static_cast<double>(self->gyro_cali_.data()[2]) /
-                                         static_cast<double>(self->cali_counter_) *
-                                         self->GetGyroLSB() * M_DEG2RAD_MULT;
+        if (cali_cnt == 0)
+        {
+          LibXR::STDIO::Printf<
+              "ICM42688 calibration failed: no samples collected.\r\n">();
+          return -1;
+        }
+
+        const float scale = self->GetGyroLSB() * M_DEG2RAD_MULT;
+        const Eigen::Matrix<float, 3, 1> new_bias(
+            CaliMean(cali_sum.data()[0], cali_cnt) * scale,
+            CaliMean(cali_sum.data()[1], cali_cnt) * scale,
+            CaliMean(cali_sum.data()[2], cali_cnt) * scale);
 
         LibXR::STDIO::Printf<"\r\nCalibration result - x: %f, y: %f, z: %f\r\n">(
-            self->gyro_data_key_.data_.x(), self->gyro_data_key_.data_.y(),
-            self->gyro_data_key_.data_.z());
+            new_bias.x(), new_bias.y(), new_bias.z());
 
         LibXR::STDIO::Printf<"Analyzing calibration quality...\r\n">();
-        self->gyro_cali_ = Eigen::Matrix<int64_t, 3, 1>(0.0, 0.0, 0.0);
-        self->cali_counter_ = 0;
-        self->in_cali_ = true;
+        {
+          LibXR::Mutex::LockGuard lock(self->cali_mutex_);
+          self->gyro_cali_ = Eigen::Matrix<int64_t, 3, 1>(0, 0, 0);
+          self->cali_counter_ = 0;
+          self->in_cali_.store(1U, std::memory_order_release);
+        }
         for (int i = 0; i < 60; i++)
         {
           LibXR::STDIO::Printf<"Progress: %d / 60\r">(i);
           LibXR::Thread::Sleep(1000);
         }
         LibXR::STDIO::Printf<"\r\nProgress: Done\r\n">();
-        self->in_cali_ = false;
+        {
+          LibXR::Mutex::LockGuard lock(self->cali_mutex_);
+          self->in_cali_.store(0U, std::memory_order_release);
+          cali_sum = self->gyro_cali_;
+          cali_cnt = self->cali_counter_;
+        }
         LibXR::Thread::Sleep(1000);
 
-        LibXR::STDIO::Printf<"\r\nCalibration error - x: %f, y: %f, z: %f\r\n">(
-            static_cast<double>(self->gyro_cali_.data()[0]) /
-                    static_cast<double>(self->cali_counter_) * self->GetGyroLSB() *
-                    M_DEG2RAD_MULT -
-                self->gyro_data_key_.data_.x(),
-            static_cast<double>(self->gyro_cali_.data()[1]) /
-                    static_cast<double>(self->cali_counter_) * self->GetGyroLSB() *
-                    M_DEG2RAD_MULT -
-                self->gyro_data_key_.data_.y(),
-            static_cast<double>(self->gyro_cali_.data()[2]) /
-                    static_cast<double>(self->cali_counter_) * self->GetGyroLSB() *
-                    M_DEG2RAD_MULT -
-                self->gyro_data_key_.data_.z());
+        if (cali_cnt == 0)
+        {
+          LibXR::STDIO::Printf<
+              "ICM42688 calibration failed: no samples collected.\r\n">();
+          return -1;
+        }
 
-        self->gyro_data_key_.Set(self->gyro_data_key_.data_);
+        LibXR::STDIO::Printf<"\r\nCalibration error - x: %f, y: %f, z: %f\r\n">(
+            CaliMean(cali_sum.data()[0], cali_cnt) * scale - new_bias.x(),
+            CaliMean(cali_sum.data()[1], cali_cnt) * scale - new_bias.y(),
+            CaliMean(cali_sum.data()[2], cali_cnt) * scale - new_bias.z());
+
+        self->gyro_data_key_.Set(new_bias);
         LibXR::STDIO::Printf<"Calibration data saved.\r\n">();
       }
     }
@@ -680,7 +782,8 @@ class ICM42688
               "Gyro: x = %+5f, y = %+5f, z = %+5f | Temp: %+5f\r\n">(
               self->accl_data_.x(), self->accl_data_.y(), self->accl_data_.z(),
               self->gyro_data_.x(), self->gyro_data_.y(), self->gyro_data_.z(),
-              self->temperature_);
+              std::bit_cast<float>(
+                  self->temperature_bits_.load(std::memory_order_relaxed)));
           LibXR::Thread::Sleep(delay);
           time -= delay;
         }
@@ -706,16 +809,16 @@ class ICM42688
     switch (accl_range_)
     {
       case AcclRange::RANGE_16G:
-        return 1.0 / 2048.0;
+        return 1.0f / 2048.0f;
       case AcclRange::RANGE_8G:
-        return 1.0 / 4096.0;
+        return 1.0f / 4096.0f;
       case AcclRange::RANGE_4G:
-        return 1.0 / 8192.0;
+        return 1.0f / 8192.0f;
       case AcclRange::RANGE_2G:
-        return 1.0 / 16384.0;
+        return 1.0f / 16384.0f;
       default:
         ASSERT(false);
-        return 0.0;
+        return 0.0f;
     }
   }
 
@@ -731,42 +834,48 @@ class ICM42688
     switch (gyro_range_)
     {
       case GyroRange::DPS_2000:
-        return 1.0 / 16.384f;
+        return 1.0f / 16.384f;
       case GyroRange::DPS_1000:
-        return 1.0 / 32.768f;
+        return 1.0f / 32.768f;
       case GyroRange::DPS_500:
-        return 1.0 / 65.536f;
+        return 1.0f / 65.536f;
       case GyroRange::DPS_250:
-        return 1.0 / 131.072f;
+        return 1.0f / 131.072f;
       case GyroRange::DPS_125:
-        return 1.0 / 262.144f;
+        return 1.0f / 262.144f;
       case GyroRange::DPS_62_5:
-        return 1.0 / 524.288f;
+        return 1.0f / 524.288f;
       case GyroRange::DPS_31_25:
-        return 1.0 / 1048.576f;
+        return 1.0f / 1048.576f;
       case GyroRange::DPS_15_625:
-        return 1.0 / 2097.152f;
+        return 1.0f / 2097.152f;
       default:
         ASSERT(false);
-        return 0.0;
+        return 0.0f;
     }
   }
 
  private:
-  static constexpr uint32_t kSpiTimeoutMs = 20U;
+  static constexpr uint32_t SPI_TIMEOUT_MS = 20U;
+  static constexpr uint32_t TEMP_TIMEOUT_MS = 200U;
+  static constexpr float TEMP_MIN_C = -40.0f;
+  static constexpr float TEMP_MAX_C = 100.0f;
 
   DataRate data_rate_;
   AcclRange accl_range_;
   GyroRange gyro_range_;
-  float temperature_ = 0.0f;
+  std::atomic<uint32_t> temperature_bits_{0U};
+  std::atomic<uint32_t> last_temp_ms_{0U};
+  std::atomic<uint32_t> has_temp_{0U};
   float target_temperature_ = 25.0f;
 
   bool enable_clk_in_ = false;
-  bool in_cali_ = false;
+  std::atomic<uint32_t> in_cali_{0U};
   uint32_t cali_counter_ = 0;
   Eigen::Matrix<std::int64_t, 3, 1> gyro_cali_;
 
   LibXR::MicrosecondTimestamp last_int_time_ = 0;
+  bool has_last_int_time_ = false;  // ISR only. Zero is a valid timestamp.
   LibXR::MicrosecondTimestamp::Duration dt_ = 0;
 
   uint8_t buffer_[ICM42688_READ_LEN] = {};
@@ -784,5 +893,6 @@ class ICM42688
   LibXR::Semaphore new_data_;
   LibXR::RamFS::File cmd_file_;
   LibXR::Database::Key<Eigen::Matrix<float, 3, 1>> gyro_data_key_;
+  LibXR::Mutex cali_mutex_;
   LibXR::Thread thread_;
 };
